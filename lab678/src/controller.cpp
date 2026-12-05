@@ -13,6 +13,7 @@
 #include <string>
 #include <cerrno>
 #include <utility>
+#include <vector>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -25,6 +26,7 @@ constexpr auto timeout = std::chrono::milliseconds(1500);
 struct Node {
     pid_t pid;
     std::string route;
+    int parent;
     bool ready = false;
     bool removing = false;
     Clock::time_point deadline;
@@ -43,9 +45,9 @@ struct Probe {
 volatile std::sig_atomic_t interrupted = 0;
 void interrupt(int) { interrupted = 1; }
 
-bool send(zmq::socket_t &socket, const Node &node, const std::string &message) {
+bool send(zmq::socket_t &socket, const std::string &route, const std::string &message) {
     try {
-        if (!socket.send(zmq::buffer(node.route),
+        if (!socket.send(zmq::buffer(route),
                          zmq::send_flags::sndmore | zmq::send_flags::dontwait)) // Первый кадр — адрес, дальше пойдёт команда
             return false;
         return socket.send(zmq::buffer(message), zmq::send_flags::dontwait).has_value();
@@ -66,7 +68,49 @@ void exec_error(int id, const char *reason) {
 }
 
 struct Children {
+    std::string directory;
     std::map<int, Node> nodes;
+
+    std::string socket_path(const std::string &route) const {
+        return directory + "/" + route + ".sock";
+    }
+
+    bool available(int id, bool waiting_for_reply = false) const {
+        // До узла можно добраться, только если живы все его предки
+        while (id != -1) {
+            auto it = nodes.find(id);
+            if (it == nodes.end() || it->second.pid <= 0 || !it->second.ready)
+                return false;
+            if (it->second.removing && !waiting_for_reply) return false;
+            id = it->second.parent;
+        }
+        return true;
+    }
+
+    void reap(Node &node, int signal) const {
+        if (node.pid > 0) {
+            kill(node.pid, signal);
+            if (signal == SIGTERM) kill(node.pid, SIGCONT);
+            while (waitpid(node.pid, nullptr, 0) < 0 && errno == EINTR) {}
+            node.pid = -1;
+        }
+        unlink(socket_path(node.route).c_str());
+    }
+
+    void erase_branch(int root) {
+        std::vector<int> branch;
+        for (const auto &[id, node] : nodes) {
+            int ancestor = id;
+            while (ancestor != -1 && ancestor != root)
+                ancestor = nodes.at(ancestor).parent;
+            if (ancestor == root) branch.push_back(id);
+        }
+        // При штатном remove закрываем всю ветку, включая потомков
+        for (int id : branch) {
+            reap(nodes.at(id), SIGTERM);
+            nodes.erase(id);
+        }
+    }
 
     ~Children() {
         for (const auto &[id, node] : nodes)
@@ -74,9 +118,11 @@ struct Children {
                 kill(node.pid, SIGTERM);
                 kill(node.pid, SIGCONT);
             }
-        for (const auto &[id, node] : nodes)
+        for (auto &[id, node] : nodes) {
             if (node.pid > 0)
                 while (waitpid(node.pid, nullptr, 0) < 0 && errno == EINTR) {}
+            unlink(socket_path(node.route).c_str());
+        }
     }
 };
 
@@ -101,7 +147,7 @@ int main(int argc, char **argv) {
         router.set(zmq::sockopt::linger, 0);
         router.bind(endpoint);
 
-        Children children;
+        Children children{directory, {}};
         auto &nodes = children.nodes;
         std::map<Token, Request> requests;
         std::map<Token, Probe> probes;
@@ -109,6 +155,17 @@ int main(int argc, char **argv) {
         std::string input_buffer;
         bool input_open = true;
         Token next = 0;
+
+        auto send_to = [&](int id, std::string message) {
+            if (!children.available(id)) return false;
+            const Node *node = &nodes.at(id);
+            // Каждый воркер снимает свой следующий адрес и передаёт остаток дальше
+            while (node->parent != -1) {
+                message = "@" + node->route + " " + message;
+                node = &nodes.at(node->parent);
+            }
+            return send(router, node->route, message);
+        };
 
         auto command = [&](const std::string &line) {
             std::istringstream input(line);
@@ -119,8 +176,7 @@ int main(int argc, char **argv) {
                 Token token = ++next;
                 Probe probe{{}, {}, Clock::now() + timeout};
                 for (const auto &[key, node] : nodes) {
-                    if (node.pid > 0 && node.ready && !node.removing &&
-                        send(router, node, std::to_string(token) + " ping"))
+                    if (send_to(key, std::to_string(token) + " ping"))
                         probe.waiting.insert(key);
                     else
                         probe.unavailable.insert(key);
@@ -134,30 +190,42 @@ int main(int argc, char **argv) {
             }
             auto it = nodes.find(id);
             if (action == "create") {
-                if ((input >> extra) && (extra != "-1" || input >> extra)) {
-                    std::cout << "Error: Parent not found\n";
+                int parent = -1;
+                input >> std::ws;
+                if (id == -1 || (!input.eof() && (!(input >> parent) || input >> extra))) {
+                    std::cout << "Error: Invalid command\n";
                     return;
                 }
                 if (it != nodes.end()) {
                     std::cout << "Error: Already exists\n";
                     return;
                 }
+                if (parent != -1 && nodes.find(parent) == nodes.end()) {
+                    std::cout << "Error: Parent not found\n";
+                    return;
+                }
+                if (!children.available(parent)) {
+                    std::cout << "Error: Parent is unavailable\n";
+                    return;
+                }
                 std::string route = std::to_string(id) + "-" + std::to_string(++next);
-                char *args[] = {worker.data(), endpoint.data(), route.data(), nullptr};
+                std::string upstream = parent == -1 ? endpoint :
+                    "ipc://" + children.socket_path(nodes.at(parent).route);
+                std::string downstream = "ipc://" + children.socket_path(route);
+                char *args[] = {worker.data(), upstream.data(), route.data(), downstream.data(), nullptr};
                 pid_t pid;
                 if (posix_spawn(&pid, worker.c_str(), nullptr, nullptr, args, environ)) { // Запускаем worker, получаем PID
                     std::cout << "Error: Cannot start worker\n";
                     return;
                 }
-                nodes.emplace(id, Node{pid, route, false, false, Clock::now() + timeout});
+                nodes.emplace(id, Node{pid, route, parent, false, false, Clock::now() + timeout});
             } else if (action == "remove" && !(input >> extra)) {
                 if (it == nodes.end()) {
                     std::cout << "Error: Not found\n";
                     return;
                 }
                 auto &node = it->second;
-                if (node.pid <= 0 || node.removing ||
-                    !send(router, node, std::to_string(++next) + " stop")) {
+                if (!send_to(id, std::to_string(++next) + " stop")) {
                     std::cout << "Error: Node is unavailable\n";
                     return;
                 }
@@ -184,10 +252,8 @@ int main(int argc, char **argv) {
                     }
                     payload = "set " + key + " " + std::to_string(value);
                 }
-                const auto &node = it->second;
                 Token token = ++next;
-                if (node.pid <= 0 || node.removing ||
-                    !send(router, node, std::to_string(token) + " " + payload)) {
+                if (!send_to(id, std::to_string(token) + " " + payload)) {
                     exec_error(id, "Node is unavailable");
                     return;
                 }
@@ -208,23 +274,31 @@ int main(int argc, char **argv) {
                 if (exited == node.pid) {
                     if (node.removing && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
                         std::cout << "Ok\n";
-                        it = nodes.erase(it);
+                        int removed_id = id;
+                        node.pid = -1;
+                        children.erase_branch(removed_id);
+                        it = nodes.upper_bound(removed_id);
                         continue;
                     }
                     if (!node.ready) {
                         std::cout << "Error: Worker did not start\n";
+                        unlink(children.socket_path(node.route).c_str());
                         it = nodes.erase(it);
                         continue;
                     }
                     if (node.removing) std::cout << "Error: Node is unavailable\n";
                     node.pid = -1; // ID остаётся в списке для pingall
+                    unlink(children.socket_path(node.route).c_str());
                 } else if ((!node.ready || node.removing) && now >= node.deadline) {
-                    kill(node.pid, SIGKILL);
-                    while (waitpid(node.pid, nullptr, 0) < 0 && errno == EINTR) {}
-                    std::cout << (node.ready ? "Error: Node is unavailable\n"
-                                             : "Error: Worker did not start\n");
-                    it = nodes.erase(it);
-                    continue;
+                    children.reap(node, SIGKILL);
+                    if (node.removing) {
+                        std::cout << "Error: Node is unavailable\n";
+                    } else {
+                        std::cout << (node.parent == -1 ? "Error: Worker did not start\n"
+                                                        : "Error: Parent is unavailable\n");
+                        it = nodes.erase(it);
+                        continue;
+                    }
                 }
                 starting |= !node.ready;
                 removing |= node.removing && node.pid > 0;
@@ -232,12 +306,23 @@ int main(int argc, char **argv) {
             }
 
             for (auto it = requests.begin(); it != requests.end();) {
-                if (now < it->second.deadline) { ++it; continue; }
+                if (now < it->second.deadline && children.available(it->second.id, true)) {
+                    ++it;
+                    continue;
+                }
                 exec_error(it->second.id, "Node is unavailable");
                 it = requests.erase(it);
             }
             for (auto it = probes.begin(); it != probes.end();) {
                 auto &probe = it->second;
+                for (auto waiting = probe.waiting.begin(); waiting != probe.waiting.end();) {
+                    if (children.available(*waiting, true)) {
+                        ++waiting;
+                    } else {
+                        probe.unavailable.insert(*waiting);
+                        waiting = probe.waiting.erase(waiting);
+                    }
+                }
                 if (!probe.waiting.empty() && now < probe.deadline) { ++it; continue; }
                 probe.unavailable.merge(probe.waiting); // Эти узлы не ответили в срок
                 std::cout << "Ok: ";
@@ -288,14 +373,18 @@ int main(int argc, char **argv) {
             if (!(items[0].revents & ZMQ_POLLIN)) continue;
             zmq::message_t identity, data;
             if (!router.recv(identity) || !router.recv(data)) continue;
-            std::string route = identity.to_string();
+            std::string packet = data.to_string();
+            auto separator = packet.find(' ');
+            if (separator == std::string::npos) continue;
+            // Ответ содержит адрес исходного воркера, даже если его переслали предки
+            std::string route = packet.substr(0, separator);
             std::istringstream route_input(route);
             int id;
             if (!(route_input >> id)) continue;
             auto node = nodes.find(id);
             if (node == nodes.end() || node->second.route != route) continue;
 
-            std::string body = data.to_string();
+            std::string body = packet.substr(separator + 1);
             if (body == "hello" && !node->second.ready) { // Воркер подключился и готов
                 node->second.ready = true;
                 std::cout << "Ok: " << node->second.pid << '\n';
